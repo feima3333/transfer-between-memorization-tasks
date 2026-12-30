@@ -15,21 +15,23 @@ trajectory in metrics.json. Two output families come out of this one script:
     donor. ``original`` resets nothing (the raw donor). Eight conditions:
         original, knockout_C, knockout_G, knockout_F, knockout_CF, knockout_CG, knockout_GF,
         knockout_CGF.
-    This is Fig 4's Original reference, and supplies Fig 5's two anchors: ``knockout_GF`` is the
-    "conv only" ceiling (donor conv, everything else fresh) and ``knockout_CGF`` is the "nothing"
-    floor (every component fresh -> must land on the from-scratch band).
+    This is Fig 4's Original reference, and supplies the keep-only curves of Figs A3 and A4 (every
+    non-kept component fresh): ``knockout_CF`` keeps BN, ``knockout_CG`` keeps FC, ``knockout_GF``
+    keeps conv. ``knockout_CGF`` is the "nothing" floor (must land on the from-scratch band).
 
 (2) SVD SURGERY + FC/BN RESET + ALIGNMENT
-    ->  CHECKPOINT_DIR/surgery_svd_fcbn_reset_labelseed42/<donor>/<condition>/epoch<k>/
-    Fig 5(init)'s three lines. Each conv weight is measured through the reduced SVD of
+    ->  CHECKPOINT_DIR/surgery_svd_init_reset_labelseed42/<donor>/<condition>/epoch<k>/
+    Fig 5's three lines. Each conv weight is measured through the reduced SVD of
     ``W.reshape(Cout, -1) = U diag(Sigma) V^T``; the surgery swaps ONE side of that factorization
     for the donor's own EPOCH-0 ORIGINAL INIT (seed 21) factors and keeps the other, then undoes
     the resulting representation drift with a per-layer orthogonal Procrustes rotation. The FC and
-    BN affine are reset to the same fresh Kaiming model as (1) AFTER the alignment, so the conv
-    weights are the only surviving donor channel and this family shares (1)'s ``knockout_GF`` /
-    ``knockout_CGF`` anchors. Three conditions:
+    BN affine are reset to the same EPOCH-0 ORIGINAL INIT, AFTER the alignment, so the conv weights
+    are the only surviving donor channel and every reset value comes from one initialization.
+    ``--fcbn-reset fresh`` resets FC/BN to the fresh Kaiming model of (1) instead and writes to
+    surgery_svd_fcbn_reset_labelseed42/ (the variant shown in arXiv v1). Three conditions:
         conv_only               keep the donor conv whole (no SVD surgery); reset gamma/beta + FC.
-                                Identical to ``knockout_GF`` -- the conv-only ceiling.
+                                The conv-only ceiling (with ``--fcbn-reset fresh`` it is identical
+                                to ``knockout_GF``).
         reset_u_uinit_aligned   keep the donor Sigma and V; replace U with the epoch-0 init U0
                                 ("keep S&V"), then align; then reset gamma/beta + FC.
         reset_sv_svinit_aligned keep the donor U; replace Sigma and V with the epoch-0 init
@@ -96,7 +98,7 @@ from common.alignment import (
     restore_bn,
     snapshot_bn,
 )
-from common.checkpoints import load_ckpt_into_model
+from common.checkpoints import extract_state, load_ckpt_into_model
 from common.config import CHECKPOINT_DIR
 from common.data import CIFAR10RandomLabels, cifar_transform, seed_everything
 from common.engine import fit_model
@@ -109,8 +111,8 @@ from common.svd_ops import (
     resolve_conv,
 )
 
-# The fresh Kaiming model whose weights supply every reset value (knockout conv/FC, and the FC/BN
-# reset of the SVD family). MUST differ from the training seed 21: a seed-21 Kaiming model is
+# The fresh Kaiming model whose weights supply every knockout reset value (and the SVD family's FC/BN
+# reset under ``--fcbn-reset fresh``). MUST differ from the training seed 21: a seed-21 Kaiming model is
 # byte-identical to every donor's epoch0000, which would make the knockout a no-op.
 FRESH_RESET_SEED = 12345
 
@@ -137,15 +139,16 @@ KNOCKOUT_FACTORS: dict[str, tuple[str, ...]] = {
 # conv surgery + alignment first.
 SVD_CONDITIONS = ("conv_only", "reset_u_uinit_aligned", "reset_sv_svinit_aligned")
 
-# The FC/BN reset every SVD condition applies AFTER the alignment: it is exactly `knockout_GF`, so
-# `conv_only` reproduces that anchor and the two SVD lines sit on the same baseline. BN running
+# The FC/BN reset every SVD condition applies AFTER the alignment, so `conv_only` and the two SVD
+# lines sit on the same baseline. BN running
 # buffers are intentionally NOT reset -- train() normalizes by batch statistics and never reads
 # them, so they can only move the init_eval number, not the trajectory.
 FCBN_RESET_FACTORS: tuple[str, ...] = ("gammabeta", "fc")
 
 # Default checkpoint sub-directory per family (overridable with --out-name).
 KNOCKOUT_OUT = "surgery_svd_t0_labelseed42"
-SVD_OUT = "surgery_svd_fcbn_reset_labelseed42"
+SVD_OUT = {"init": "surgery_svd_init_reset_labelseed42",     # Fig 5
+           "fresh": "surgery_svd_fcbn_reset_labelseed42"}   # arXiv v1 variant
 
 ALL_CONDITIONS = tuple(KNOCKOUT_FACTORS) + SVD_CONDITIONS
 ALIGN_BATCH_SIZE = 256  # the Procrustes pass is a read-only forward pass; larger batches run faster
@@ -163,8 +166,8 @@ def build_fresh_state(device: str) -> dict[str, torch.Tensor]:
     """The state dict of a fresh Kaiming ``WideCNN_BN`` seeded ``FRESH_RESET_SEED``.
 
     One model is the single source of every reset value: its conv weights (kaiming_normal + bias 0),
-    its FC readout (normal(0, 0.01) + bias 0) and its BN affine ((1, 0)). Both the knockout and the
-    SVD family's FC/BN reset read from it, so ``knockout_GF`` and ``conv_only`` are bit-identical.
+    its FC readout (normal(0, 0.01) + bias 0) and its BN affine ((1, 0)). The knockout reads from it,
+    and so does the SVD family's FC/BN reset under ``--fcbn-reset fresh``.
     """
     seed_everything(FRESH_RESET_SEED)
     fresh = WideCNN_BN().to(device)
@@ -172,30 +175,30 @@ def build_fresh_state(device: str) -> dict[str, torch.Tensor]:
 
 
 @torch.no_grad()
-def apply_reset(model: WideCNN_BN, factors: tuple[str, ...], fresh_state: dict) -> dict[str, int]:
-    """Reset the named components of a loaded donor to the fresh Kaiming model's values.
+def apply_reset(model: WideCNN_BN, factors: tuple[str, ...], reset_state: dict) -> dict[str, int]:
+    """Reset the named components of a loaded donor to the values in ``reset_state``.
 
-    conv resets both weight and bias; gammabeta copies the BN affine (which the fresh model holds at
-    (1, 0)); fc resets weight and bias. Returns {component: n_params_reset} for provenance.
+    conv resets both weight and bias; gammabeta copies the BN affine (which an untrained model holds
+    at (1, 0)); fc resets weight and bias. Returns {component: n_params_reset} for provenance.
     """
     n: dict[str, int] = {}
     if "conv" in factors:
         for path in ALL_CONV_PATHS:
             conv = resolve_conv(model, path)
-            conv.weight.copy_(fresh_state[f"{path}.weight"].to(conv.weight))
+            conv.weight.copy_(reset_state[f"{path}.weight"].to(conv.weight))
             if conv.bias is not None:  # ConvBNReLU convs keep bias=True
-                conv.bias.copy_(fresh_state[f"{path}.bias"].to(conv.bias))
+                conv.bias.copy_(reset_state[f"{path}.bias"].to(conv.bias))
         n["conv"] = sum(resolve_conv(model, p).weight.numel() for p in ALL_CONV_PATHS)
     if "gammabeta" in factors:
         for name, m in model.named_modules():
             if isinstance(m, nn.BatchNorm2d):
-                m.weight.copy_(fresh_state[f"{name}.weight"].to(m.weight))
-                m.bias.copy_(fresh_state[f"{name}.bias"].to(m.bias))
+                m.weight.copy_(reset_state[f"{name}.weight"].to(m.weight))
+                m.bias.copy_(reset_state[f"{name}.bias"].to(m.bias))
         n["gammabeta"] = sum(m.weight.numel() + m.bias.numel()
                              for m in model.modules() if isinstance(m, nn.BatchNorm2d))
     if "fc" in factors:
-        model.fc.weight.copy_(fresh_state["fc.weight"].to(model.fc.weight))
-        model.fc.bias.copy_(fresh_state["fc.bias"].to(model.fc.bias))
+        model.fc.weight.copy_(reset_state["fc.weight"].to(model.fc.weight))
+        model.fc.bias.copy_(reset_state["fc.bias"].to(model.fc.bias))
         n["fc"] = model.fc.weight.numel() + model.fc.bias.numel()
     return n
 
@@ -275,7 +278,7 @@ def build_reset_sv_aligned(donor_ckpt: Path, sv_init: dict, loader: DataLoader,
     return mod, meta
 
 
-def build_surgery_model(condition: str, donor_ckpt: Path, fresh_state: dict, init_reps,
+def build_surgery_model(condition: str, donor_ckpt: Path, reset_state: dict, init_reps,
                         loader, device: torch.device
                         ) -> tuple[WideCNN_BN, dict[str, Any]]:
     """Dispatch a single (condition, donor epoch) to its surgery; return (model, surgery meta)."""
@@ -286,10 +289,10 @@ def build_surgery_model(condition: str, donor_ckpt: Path, fresh_state: dict, ini
         model = WideCNN_BN().to(device)
         load_ckpt_into_model(model, donor_ckpt, str(device))
         surgery["reset_factors"] = list(factors)
-        surgery["params_reset"] = apply_reset(model, factors, fresh_state)
+        surgery["params_reset"] = apply_reset(model, factors, reset_state)
         return model, surgery
 
-    # SVD family: (optional) conv surgery + alignment, THEN the FC/BN reset (== knockout_GF).
+    # SVD family: (optional) conv surgery + alignment, THEN the FC/BN reset.
     if condition == "conv_only":
         model = WideCNN_BN().to(device)
         load_ckpt_into_model(model, donor_ckpt, str(device))
@@ -309,7 +312,7 @@ def build_surgery_model(condition: str, donor_ckpt: Path, fresh_state: dict, ini
         raise ValueError(f"unknown condition: {condition!r}")
 
     surgery["fc_bn_reset_factors"] = list(FCBN_RESET_FACTORS)
-    surgery["fc_bn_reset_params"] = apply_reset(model, FCBN_RESET_FACTORS, fresh_state)
+    surgery["fc_bn_reset_params"] = apply_reset(model, FCBN_RESET_FACTORS, reset_state)
     return model, surgery
 
 
@@ -321,12 +324,16 @@ def parse_args(argv=None):
                         "checkpoints/ for the chosen --donor)")
     p.add_argument("--condition", choices=list(ALL_CONDITIONS), default="original")
     p.add_argument("--epochs", type=int, nargs="+",
-                   default=[0, 5, 10, 15, 20, 25, 30, 35, 40],
+                   default=[0, 5, 10, 15, 20, 25, 30, 35, 40, 45],
                    help="donor pretraining epochs to run surgery on (randpixel donors usually only "
                         "have 0 5 10 15)")
     p.add_argument("--out-name", default=None,
                    help="checkpoint sub-directory under CHECKPOINT_DIR (default: "
-                        f"{KNOCKOUT_OUT} for the knockout family, {SVD_OUT} for the SVD family)")
+                        f"{KNOCKOUT_OUT} for the knockout family, "
+                        f"{SVD_OUT['init']} for the SVD family)")
+    p.add_argument("--fcbn-reset", choices=("init", "fresh"), default="init",
+                   help="SVD family only: reset FC and BN affine to the donor's epoch-0 original init "
+                        "(default, Fig 5) or to a fresh Kaiming draw")
     p.add_argument("--seed", type=int, default=21, help="downstream init + dataloader shuffle seed")
     p.add_argument("--label-seed", type=int, default=42, help="downstream random-label seed")
     p.add_argument("--lr", type=float, default=0.01)
@@ -346,10 +353,15 @@ def main(argv=None):
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
     is_svd = args.condition in SVD_CONDITIONS
-    out_name = args.out_name or (SVD_OUT if is_svd else KNOCKOUT_OUT)
+    out_name = args.out_name or (SVD_OUT[args.fcbn_reset] if is_svd else KNOCKOUT_OUT)
     donor_dir = resolve_donor_dir(args.donor, args.donor_ckpt_dir)
 
-    fresh_state = build_fresh_state(str(device))
+    # Fig 5 resets FC/BN to the donor's own epoch-0 init, the same source as the SVD factors.
+    reset_to_init = is_svd and args.fcbn_reset == "init"
+    if reset_to_init:
+        reset_state = extract_state(torch.load(donor_dir / "epoch0000.pth", map_location=str(device)))
+    else:
+        reset_state = build_fresh_state(str(device))
     # The epoch-0 init SVD factors and the alignment loader are only needed by the two reset_* SVD
     # lines; conv_only and the knockouts need neither.
     needs_align = args.condition in ("reset_u_uinit_aligned", "reset_sv_svinit_aligned")
@@ -363,7 +375,7 @@ def main(argv=None):
 
     for epoch in args.epochs:
         donor_ckpt = donor_dir / f"epoch{epoch:04d}.pth"
-        model, surgery = build_surgery_model(args.condition, donor_ckpt, fresh_state,
+        model, surgery = build_surgery_model(args.condition, donor_ckpt, reset_state,
                                              init_reps, loader, device)
 
         run_dir = CHECKPOINT_DIR / out_name / args.donor / args.condition / f"epoch{epoch:04d}"
@@ -374,8 +386,9 @@ def main(argv=None):
             "donor_ckpt": str(donor_ckpt),
             "upstream_epoch": int(epoch),
             "condition": args.condition,
-            "reset_target": "fresh_kaiming_seed12345",
-            "fresh_reset_seed": FRESH_RESET_SEED,
+            "reset_target": ("donor_epoch0000_original_init" if reset_to_init
+                             else f"fresh_kaiming_seed{FRESH_RESET_SEED}"),
+            "fresh_reset_seed": None if reset_to_init else FRESH_RESET_SEED,
             "svd_init_source": ("donor_epoch0000_original_init" if needs_align else None),
             "surgery": surgery,
             "seed": args.seed,

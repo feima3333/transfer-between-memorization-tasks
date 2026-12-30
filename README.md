@@ -1,9 +1,9 @@
 # Localizing Transfer Between Memorization Tasks
 
-Reproduction code for the paper **"Localizing Transfer Between Memorization Tasks."** In this paper, we investigate transfer learning under memorization. This enables us to generate many synthetic tasks like image classification with random labels or random pixels. We identify **equivalent transfer**, where one additional pre-training epoch acts approximately like one fine-tuning epoch, and **non-equivalent transfer**, where pre-training on a severely mismatched data distribution, for a short period, can be even more **efficient** than directly training on the downstream task. We also decompose and localize the transfer effect into two separate effects: a **"trivial"** magnitude-driven transfer (in the last layer) and a **"non-trivial"** structure-driven transfer (in the other layers), which can be partially attributed to the weight covariance.
+Reproduction code for the paper **["Localizing Transfer Between Memorization Tasks"](https://arxiv.org/abs/2610.00771)** (Yimiao Yu and Florentin Guth). In this paper, we investigate transfer learning under memorization. This enables us to generate many synthetic tasks like image classification with random labels or random pixels. We identify **equivalent transfer**, where one additional pre-training epoch acts approximately like one fine-tuning epoch, and **non-equivalent transfer**, where pre-training on a severely mismatched data distribution, for a short period, can be even more **efficient** than directly training on the downstream task. We also decompose and localize the transfer effect into two separate effects: a **"trivial"** magnitude-driven transfer (in the last layer) and a **"non-trivial"** structure-driven transfer (in the other layers), which can be partially attributed to the weight covariance.
 
  
-The whole paper — **7 figures + 1 table** — regenerates from this repo with no path edits.
+The whole paper — **10 figures + 1 table** — regenerates from this repo with no path edits.
 
 ---
 
@@ -32,7 +32,7 @@ retraining**:
 ```bash
 # figures -> outputs/*.png   (each notebook is self-contained; a few minutes each, they fit sigmoids)
 jupyter nbconvert --to notebook --execute --inplace figures/fig1_t0_definition.ipynb
-#   ... likewise fig2..fig5, figA1, figA2
+#   ... likewise fig2..fig5, figA1..figA5
 
 # Table 1 -> printed DataFrame (FC norm growth x23.7 / x14.4)
 python tables/norm_growth.py
@@ -53,7 +53,7 @@ outputs/     figures land here (gitignored)
 data/        CIFAR-10 (gitignored, auto-downloaded)
 ```
 
-## The 7 figures and 1 table
+## The 10 figures and 1 table
 
 | Paper item | Entry point | Reads |
 |---|---|---|
@@ -62,9 +62,24 @@ data/        CIFAR-10 (gitignored, auto-downloaded)
 | Fig 3 — resampling | `figures/fig3_resampling.ipynb` | label/pixel resampling |
 | Fig 4 — weight ablation | `figures/fig4_weight_ablation.ipynb` | init-reset knockouts + rescale |
 | Fig 5 — SVD surgery + alignment | `figures/fig5_svd_alignment.ipynb` | conv-only / keep S&V / keep U |
-| Fig A1 — ablation + alignment | `figures/figA1_weight_ablation_aligned.ipynb` | + Procrustes-aligned overlay |
-| Fig A2 — ablation (random pixel) | `figures/figA2_weight_ablation_randpixel.ipynb` | random-pixel upstream |
+| Fig 6 — ablation + alignment | `figures/figA1_weight_ablation_aligned.ipynb` | + Procrustes-aligned overlay |
+| Fig 7 — ablation (random pixel) | `figures/figA2_weight_ablation_randpixel.ipynb` | random-pixel upstream |
+| Fig 8 — ablation, fresh reset | `figures/figA3_weight_ablation_fresh.ipynb` | fresh-reset knockouts + rescale |
+| Fig 9 — ablation, fresh reset (random pixel) | `figures/figA4_weight_ablation_randpixel_fresh.ipynb` | random-pixel upstream |
+| Fig 10 — SVD surgery, fresh reset, 3 seeds | `figures/figA5_svd_alignment_multiseed.ipynb` | mean and min–max over 3 draws |
 | Table 1 — Frobenius norm growth | `tables/norm_growth.py` | donor checkpoints |
+
+### Figure 5 and arXiv v1
+
+In Fig 5, everything that is reset goes back to the upstream network's original (epoch 0)
+initialization. In arXiv v1 the SVD factors were reset this way, but the FC layer was reset to a fresh
+draw. The runs here (`figure_data/surgery_svd_init_reset_labelseed42/`) reset the FC layer to its
+original initialization too. The conclusions are the same.
+They also use a newer PyTorch (2.14.1 instead of 2.5.1), so single points can differ by more than the
+reset alone explains.
+
+The v1 runs are kept: conv only in `surgery_svd_t0_labelseed42/<donor>/knockout_GF`, the two SVD lines
+in `surgery_svd_fcbn_reset_labelseed42/`. `surgery_svd.py --fcbn-reset fresh` runs that variant.
 
 ## Reproducing from scratch
 
@@ -100,7 +115,7 @@ python train/drivers/fig2a_upstream_sweep.py   # Fig 2a: upstream label seeds 21
 python train/drivers/fig2b_split.py            # Fig 2b: split seeds 37/11/29/53
 python train/drivers/fig2c_finegrained.py      # Fig 2c: randpixel donor, every epoch 0-18
 
-# weight surgery (Fig 4/5/A1/A2): e.g.
+# weight surgery: e.g.
 python train/surgery_initreset.py --donor randlabel --condition keep_conv
 python train/surgery_svd.py       --donor randlabel --condition reset_sv_svinit_aligned
 ```
@@ -110,7 +125,7 @@ python train/surgery_svd.py       --donor randlabel --condition reset_sv_svinit_
 - downstream / surgery: `seed 21`, `label_seed 42`
 - Fig 2a upstream label-seed sweep: `{21, 7, 33, 55}`
 - Fig 2b split seeds: `{37, 11, 29, 53}` (D1 fixed at 35 epochs)
-- SVD-surgery fresh reset seed: `12345`
+- fresh reset draws: `12345` (Figs 8, 9), `{12345, 54321, 99999}` (Fig 10)
 
 ## Reproducibility notes
 
@@ -124,6 +139,17 @@ python train/surgery_svd.py       --donor randlabel --condition reset_sv_svinit_
   an individual t0 moves by ~1 epoch, and Table 1's ratios by a few percent (e.g. FC ×24.3 vs the
   paper's ×23.7). This is expected — the figures are about trends, and the noise floor is quoted where it
   matters.
+
+## Citation
+
+```bibtex
+@article{yu2026localizing,
+  title   = {Localizing Transfer Between Memorization Tasks},
+  author  = {Yu, Yimiao and Guth, Florentin},
+  journal = {arXiv preprint arXiv:2610.00771},
+  year    = {2026}
+}
+```
 
 ## License
 
